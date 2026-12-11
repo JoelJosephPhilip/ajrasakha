@@ -21,7 +21,7 @@ class ThePrompt(unittest.TestCase):
         prompt = anara_agent.build_prompt("seed rate?", "Mustard", "Rajasthan", "Agronomy", ["src-1__POP.pdf"])
         for part in ("seed rate?", "Crop: Mustard", "State of the record: Rajasthan", "Topic area: Agronomy", "src-1__POP.pdf"):
             self.assertIn(part, prompt)
-        self.assertIn("never present another state's advice as Rajasthan's", prompt)
+        self.assertIn("Use only documents of Rajasthan and national", prompt)
         self.assertIn("Use only my library", prompt)
 
     def test_a_bare_question_still_makes_a_prompt(self):
@@ -72,7 +72,29 @@ class TheAgentRun(unittest.TestCase):
     def test_the_prompt_asks_for_farmer_words_and_other_states(self):
         prompt = anara_agent.build_prompt("ground worms?", "Paddy", "Punjab", None)
         self.assertIn("white grubs, termites", prompt)
-        self.assertIn("name its state", prompt)
+        self.assertIn("Never use a document of another state", prompt)
+
+    def test_the_prompt_prefers_the_newest_edition(self):
+        prompt = anara_agent.build_prompt("wheat sprays?", "Wheat", "Punjab", None)
+        self.assertIn("newest edition", prompt)
+        self.assertIn("Never mix doses or products of different editions", prompt)
+
+    def test_the_prompt_falls_back_to_national_documents_when_the_state_gives_no_measure(self):
+        prompt = anara_agent.build_prompt("ground worms?", "Paddy", "Punjab", None)
+        self.assertIn("gives no control measure", prompt)
+        self.assertIn("NIPHM", prompt)
+
+    def test_passages_of_other_states_are_left_out_and_their_lines_dropped(self):
+        passages = [
+            {"passageId": "a", "documentName": "Andhra Pradesh__ANGRAU__Panchagam.pdf"},
+            {"passageId": "b", "documentName": "English__General__PACKAGE OF PRACTICES FOR CROPS.pdf"},
+        ]
+        kept, others, dropped = anara_agent._keep_state(passages, "Rajasthan")
+        self.assertEqual([p["passageId"] for p in kept], ["b"])
+        self.assertEqual((others, dropped), (["Andhra Pradesh"], {"a"}))
+        tag = lambda i: '<source type="passage">%s</source>' % i
+        text = "Kept " + tag("b") + "\nOther " + tag("a")
+        self.assertEqual(anara_agent._drop_lines_of(text, dropped), "Kept " + tag("b"))
 
     def test_a_quick_failure_is_tried_once_more(self):
         from unittest.mock import patch
@@ -87,7 +109,7 @@ class TheAgentRun(unittest.TestCase):
                 raise RuntimeError("connection reset")
             return {"text": "## Findings\nx", "citations": []}
 
-        async def fake_run(prompt):
+        async def fake_run(prompt, timeout=0):
             return run(prompt)
 
         with patch.object(anara_search, "prepare"), patch.object(anara_agent, "_run", fake_run), patch.object(
@@ -126,6 +148,24 @@ class TheWriterLaysOutTheFindings(unittest.TestCase):
         self.assertEqual(llm.call_count, 2)
         self.assertEqual(len(result["citations"]), 4)
 
+    def test_an_empty_reply_is_asked_again_when_the_findings_hold_guidance(self):
+        empty = {"answer": "", "used_passages": [], "note": "nothing answers it"}
+        full = {"answer": "The document does not specify X. Use Y.", "used_passages": [1, 2], "note": ""}
+        result, llm = self.run_draft([empty, full, full, full])
+        self.assertIn("Use Y", result["answer"])
+        self.assertIn("Do not return an empty answer", llm.call_args_list[1].args[0])
+
+    def test_an_empty_reply_stays_empty_when_the_findings_cite_nothing(self):
+        from unittest.mock import patch
+
+        import anara_drafter
+
+        empty = {"answer": "", "used_passages": [], "note": "nothing"}
+        with patch.object(anara_drafter, "call_llm", return_value=empty) as llm:
+            result = anara_drafter.draft_answer("q?", self.PASSAGES, "Paddy", None, notes="No document covers it.")
+        self.assertEqual(result["answer"], "")
+        self.assertEqual(llm.call_count, 1)
+
     def test_a_full_answer_is_not_written_again(self):
         _, llm = self.run_draft([{"answer": "full", "used_passages": [1, 2, 3, 4], "note": ""}])
         self.assertEqual(llm.call_count, 1)
@@ -134,6 +174,20 @@ class TheWriterLaysOutTheFindings(unittest.TestCase):
         thin = {"answer": "thin", "used_passages": [1], "note": ""}
         _, llm = self.run_draft([thin, thin, thin, thin])
         self.assertEqual(llm.call_count, 3)
+
+
+class TheAgentWritesTheAnswer(unittest.TestCase):
+    def test_the_prompt_carries_the_domain_layout_and_asks_for_the_answer(self):
+        prompt = anara_agent.build_prompt("dose?", "Wheat", "Punjab", "Soil Health and Nutrient Management", None, True)
+        self.assertIn("Broad:", prompt)
+        self.assertIn("Write the answer itself", prompt)
+        self.assertNotIn("do not write a final farmer-facing answer", prompt)
+
+    def test_the_finished_answer_has_plain_text_and_the_passages_it_cites(self):
+        passages = [{"passageId": "a", "documentName": "POP", "documentId": "d1", "pageNumber": 4}, {"passageId": "b"}]
+        result = anara_agent.finished_answer("## Dose" + chr(10) + "**20 kg** per acre {a}.", passages)
+        self.assertEqual(result["answer"], "Dose" + chr(10) + "20 kg per acre [P1].")
+        self.assertEqual([(c["passageNumber"], c["documentId"]) for c in result["citations"]], [(1, "d1")])
 
 
 if __name__ == "__main__":

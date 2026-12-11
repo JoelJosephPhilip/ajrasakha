@@ -28,7 +28,7 @@ MAX_PASSAGES = 8
 # a reviewer is waiting on the button, so a draft gives up after at most 3.5 minutes
 # (3 attempts of up to 70 seconds) instead of retrying for as long as the checks do
 DRAFT_ATTEMPTS = 3
-DRAFT_ATTEMPT_TIMEOUT_SECONDS = 70
+DRAFT_ATTEMPT_TIMEOUT_SECONDS = 120
 # the model reasons before it answers, and the reasoning counts against this budget: at 2048 it
 # often used all of it and returned no answer text (finish_reason "length")
 DRAFT_MAX_COMPLETION_TOKENS = 6000
@@ -100,6 +100,12 @@ Passages:
 """
 
 
+EMPTY_REPLY_REMINDER = """
+Your previous reply was empty, but the research write-up above holds findings that bear on the question. Write the
+answer now: if the documents do not specify what was asked, say so in the first sentence, naming the document, and then
+give everything the write-up holds on the topic, cited, in the layout above. Do not return an empty answer.
+"""
+
 STRUCTURES_PATH = Path(__file__).resolve().parent / "answer_structures.json"
 
 GENERIC_SHAPE = (
@@ -130,6 +136,8 @@ WRITING_RULES = """Rules for writing the answer:
 - If a title in the list names a crop, disease, pest or chemical other than the one asked, give it a plain title for the one asked.
 - For chemicals, give the products the passages list for this crop, each with the dose and waiting period of ITS OWN table row. Never mix figures from different rows. If a waiting period is missing or not credible (for example over 100 days), leave it out. When products with different modes of action are given, suggest rotating them.
 - Never mention "the passages" or "the write-up". When the documents do not cover what was asked, say so once, naming the document (for example "The Punjab Package of Practices does not specify ..."), and then give what they do recommend.
+- When passages come from different editions or years of the same document, use the newest edition's figures; name the year when an older edition is used, and never mix figures of different editions.
+- Never name an individual person (officer, staff member, scientist or author), and give no personal phone number or e-mail; name the office or post instead.
 - After each sentence put only the one to three passage numbers that hold its facts, never a long run of numbers.
 - Mark advice that is optional or depends on the farmer's case.
 
@@ -230,11 +238,11 @@ def draft_answer(
         f"The question is about the crop: {crop}. A passage about a different crop does not answer it.\n"
         if crop else ""
     )
-    def ask(shape: str, attempts: int) -> dict[str, Any]:
+    def ask(shape: str, attempts: int, extra: str = "") -> dict[str, Any]:
         template = LAYOUT_TEMPLATE if notes else PROMPT_TEMPLATE
         prompt = template.format(
             question=question, passages=_format_passages(chosen), crop_rule=crop_rule, shape=shape, notes=notes or "",
-        )
+        ) + extra
         return call_llm(
             prompt,
             validate=lambda r: isinstance(r, dict) and "answer" in r,
@@ -258,6 +266,16 @@ def draft_answer(
             result = ask(shape, 1)
         except LLMCallFailed:
             result = ask(plain, DRAFT_ATTEMPTS - 1)
+
+    if notes and not result.get("answer") and len(re.findall(r"\[P\d+\]", notes)) >= 2:
+        # the writer sometimes judges that nothing answers the question word for word and returns nothing, although
+        # the research found related guidance, which is what reviewers write such answers from: ask it once more, firmly
+        try:
+            again = ask(shape, 1, EMPTY_REPLY_REMINDER)
+        except LLMCallFailed:
+            again = {}
+        if again.get("answer"):
+            result = again
 
     if notes and result.get("answer"):
         # the writer sometimes lays out only a few of the agent's findings; try again and keep the fullest answer
