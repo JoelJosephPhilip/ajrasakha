@@ -201,7 +201,7 @@ const CropSelect = ({
                     setPickerOpen(false);
                   }}
                 >
-                  <Check className={`mr-2 h-4 w-4 ${selected === name ? "opacity-100" : "opacity-0"}`} />
+                  <Check className={`mr-2 h-4 w-4 ${selected.toLowerCase() === name.toLowerCase() ? "opacity-100" : "opacity-0"}`} />
                   <span className="capitalize">{name}</span>
                 </CommandItem>
               ))}
