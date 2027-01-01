@@ -15,11 +15,12 @@ import logging
 import re
 from typing import Optional
 
-from ajrasakha.agents.config import get_minimax_chat_model
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig, patch_config
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, Field, field_validator
 
+from ajrasakha.agents.ui_redirect import redirect_column
 from ajrasakha.agents.config import PLANNER_MODEL, resolve_thread_id, resolve_user_id, get_minimax_chat_model
 from ajrasakha.agents.thread_logging import (
     begin_conversation_turn,
@@ -74,9 +75,15 @@ from ajrasakha.agents.planner_rules import (
     is_crop_output_question,
 )
 from ajrasakha.agents.prompts import PLANNER_SYSTEM_PROMPT
-from ajrasakha.agents.state import AjraSakhaState, PlannerEntities, PlannerPlan
+from ajrasakha.agents.state import (
+    TRANSLATE_PATH_EMPTY_GDB,
+    AjraSakhaState,
+    PlannerEntities,
+    PlannerPlan,
+)
 from ajrasakha.agents.user_location import (
     load_user_location,
+    DEFAULT_LOCATION,
     maybe_persist_rephrased_query,
     maybe_persist_resolved_location,
 )
@@ -91,6 +98,17 @@ _GREETING_RE = re.compile(
 
 
 class PlannerEntitiesOutput(BaseModel):
+    # MiniMax tool calls sometimes encode an absent value as {}.
+    @field_validator("crop", "state", "district", mode="before")
+    @classmethod
+    def normalize_empty_text(cls, value: object) -> object:
+        return None if value == {} else value
+
+    @field_validator("chemicals", "places", mode="before")
+    @classmethod
+    def normalize_empty_list(cls, value: object) -> object:
+        return [] if value == {} else value
+
     crop: Optional[str] = None
     state: Optional[str] = None
     district: Optional[str] = None
@@ -106,13 +124,20 @@ class PlannerEntitiesOutput(BaseModel):
 
 
 class PlannerOutput(BaseModel):
-    @field_validator("follow_up_question", "follow_up_type", "main_question", mode="before")
+    @field_validator(
+        "follow_up_question", "follow_up_type", "main_question", "reasoning", mode="before"
+    )
     @classmethod
     def normalize_empty_optional_text(cls, value: object) -> object:
         # MiniMax tool calls sometimes encode an absent optional string as {}.
         if isinstance(value, dict) and not value:
             return None
         return value
+
+    @field_validator("missing_info", mode="before")
+    @classmethod
+    def normalize_empty_missing_info(cls, value: object) -> object:
+        return [] if value == {} else value
 
     domains: list[str] = Field(
         default_factory=lambda: ["General"],
@@ -381,6 +406,29 @@ def _default_plan_for_agriculture(user_query: Optional[str] = None) -> PlannerPl
     }
 
 
+def _repeat_unanswered_question(prev_plan: PlannerPlan, plan: PlannerPlan) -> PlannerPlan:
+    """The previous turn's plan, in the language and location of the latest message."""
+    repeated: PlannerPlan = {**prev_plan}
+    for key in (
+        "vocal_language",
+        "script_language",
+        "profile_location_prefix",
+        "profile_coordinates",
+        "location_from_profile",
+    ):
+        if key in plan:
+            repeated[key] = plan[key]
+        else:
+            repeated.pop(key, None)
+    location = {k: (plan.get("entities") or {}).get(k) for k in ("state", "district")}
+    repeated["entities"] = {**(prev_plan.get("entities") or {}), **location}
+    repeated["translate_path"] = None
+    repeated["is_follow_up"] = False
+    repeated["follow_up_type"] = None
+    repeated["reasoning"] = "follow-up to an unanswered question; searching it again"
+    return repeated
+
+
 def _planner_invoke_config(config: RunnableConfig) -> RunnableConfig:
     """Strip thread location from config so the planner LLM never sees coordinates."""
     configurable = dict((config.get("configurable") or {}))
@@ -515,7 +563,7 @@ async def _apply_domain_and_crop_async(
                 additional_remarks=additional_text,
                 default_crop_required=bool(policy.get("default_crop_required")),
                 llm=get_minimax_chat_model(
-                    max_tokens=16,
+                    max_tokens=512,
                     temperature=0,
                 ),
                 model_name=PLANNER_MODEL,
@@ -803,8 +851,17 @@ async def planner_node(
 
     try:
         planner_llm = get_minimax_chat_model()
-        llm = planner_llm.with_structured_output(PlannerOutput)
+        llm = planner_llm.with_structured_output(
+            PlannerOutput, method="function_calling"
+        )
         output = await llm.ainvoke(llm_messages, config=_planner_invoke_config(config))
+        if output is None:
+            # The model sometimes replies without the structured plan.
+            logger.warning("Planner returned no plan — retrying once")
+            output = await llm.ainvoke(llm_messages, config=_planner_invoke_config(config))
+        if output is None:
+            logger.warning("Planner returned no plan twice — using default knowledge_base plan")
+            return {"plan": _default_plan_for_agriculture(user_text)}
         trace_llm_response(
             "planner",
             output=output,
@@ -920,7 +977,8 @@ async def planner_node(
 
         configurable = config.get("configurable") or {}
         user_id = resolve_user_id(config) or configurable.get("phone_number")
-        stored_location = load_user_location(user_id) if user_id else None
+        profile_location = load_user_location(user_id) if user_id else None
+        stored_location = profile_location or dict(DEFAULT_LOCATION)
         location_sources: dict[str, str | None] = {}
         trace_event(
             "planner_user_location_lookup",
@@ -961,6 +1019,11 @@ async def planner_node(
                 plan["follow_up_question"] = await _translate_profile_location_message(
                     plan, config
                 )
+            elif prev_plan.get("translate_path") == TRANSLATE_PATH_EMPTY_GDB:
+                # The previous reply was only the expert-queue message, so there is no
+                # answer to transform. Search the previous question again: the farmer gets
+                # the answer if experts have added it, else the expert-queue message.
+                plan = _repeat_unanswered_question(prev_plan, plan)
             trace_event(
                 "planner_follow_up_finalized",
                 follow_up_type=plan.get("follow_up_type"),
@@ -1037,12 +1100,12 @@ async def planner_node(
         plan = ask_to_change_profile_location(plan, stored_location)
         if plan.get("follow_up_question") in PROFILE_LOCATION_MESSAGES:
             plan["follow_up_question"] = await _translate_profile_location_message(plan, config)
-        # Every answer is for the farmer profile location.
-        plan["location_from_profile"] = bool(stored_location)
+        # Every answer is for the farmer profile location, else the default one.
+        plan["location_from_profile"] = bool(profile_location)
         # Village/block are sent even without profile lat/long (the tools then geocode).
         plan["profile_coordinates"] = (
-            {k: stored_location.get(k) for k in ("latitude", "longitude", "village", "block")}
-            if stored_location
+            {k: profile_location.get(k) for k in ("latitude", "longitude", "village", "block")}
+            if profile_location
             else None
         )
 
@@ -1167,15 +1230,12 @@ def route_after_planner(state: AjraSakhaState) -> str:
         return "abusive_word_reply"
     if plan.get("is_follow_up"):
         return "follow_up"
+    # Before clarification: never ask for a crop only to send the farmer to a tab.
+    if redirect_column(plan):
+        return "ui_redirect"
     if not plan.get("is_complete", True):
         return "clarify"
-    return "ensure_location"
-
-
-def route_after_ensure_location(state: AjraSakhaState) -> str:
-    plan = state.get("plan") or {}
-    is_greeting = plan.get("is_greeting") or plan.get("reasoning") == "greeting"
-    if plan.get("is_agriculture_related") is False and not is_greeting:
+    if plan.get("is_agriculture_related") is False and not plan.get("is_greeting"):
         return "upload_reviewer_only"
     return "execute_plan"
 
