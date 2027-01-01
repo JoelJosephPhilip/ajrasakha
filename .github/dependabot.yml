@@ -1,0 +1,26 @@
+# Review system only: backend/ and frontend/. Other folders are not listed on purpose.
+version: 2
+updates:
+  - package-ecosystem: "npm"   # also covers pnpm
+    directory: "/backend"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "Asia/Kolkata"
+    open-pull-requests-limit: 3
+    groups:
+      backend-small-updates:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:00"
+      timezone: "Asia/Kolkata"
+    open-pull-requests-limit: 3
+    groups:
+      frontend-small-updates:
+        update-types: ["minor", "patch"]
