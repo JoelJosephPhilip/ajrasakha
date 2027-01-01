@@ -1,0 +1,45 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+# Review system only. Files outside these paths are not reviewed.
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "backend/**"
+    - "frontend/**"
+    - ".github/workflows/*reviewer*"
+    - ".github/workflows/backend-*"
+    - ".github/workflows/frontend-*"
+    # Not the review system
+    - "!backend/src/modules/acc-agent/**"
+    - "!backend/src/modules/chatbot/**"
+    - "!backend/src/modules/whatsapp/**"
+    - "!backend/src/modules/plivo/**"
+    - "!frontend/src/features/chatbotDashboard/**"
+    - "!frontend/src/features/whatsappHistory/**"
+    # GDB cleaning: delete these two lines if you own it
+    - "!backend/src/modules/gdbCleaning/**"
+    - "!frontend/src/features/gdb-cleaning/**"
+    # Generated files and lock files
+    - "!frontend/src/routeTree.gen.ts"
+    - "!**/pnpm-lock.yaml"
+  path_instructions:
+    - path: "backend/src/modules/**/controllers/**"
+      instructions: |
+        Check that every endpoint that changes data verifies the user's role, not only
+        that the user is logged in. Experts must not be able to approve, delete or edit
+        another person's answer unless the code clearly allows it.
+    - path: "backend/src/modules/answer/**"
+      instructions: |
+        Rules: an answer needs three peer approvals before the moderator step. Reject or
+        modify resets the approval count to zero. Flag changes that can skip, double count
+        or lose an approval, and multi-step database writes outside a transaction.
+    - path: "backend/src/modules/question/**"
+      instructions: |
+        Each question is allocated to one expert by workload. Flag race conditions, double
+        allocation, and status changes that can leave a question stuck.
+    - path: "frontend/src/**/*.tsx"
+      instructions: |
+        A failed request must show an error, never an empty state such as "No questions".
+        Check loading and error states.
